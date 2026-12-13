@@ -1,0 +1,177 @@
+name: Multi-platform image assemble
+description: Combine per-platform images pushed by digest into one multi-platform image and tag it via `docker buildx imagetools create`.
+author: Sergey Kanafyev
+
+branding:
+  icon: layers
+  color: blue
+
+inputs:
+  image:
+    description: >
+      Image repository the per-platform images were pushed to by digest and
+      the tags are created in, e.g. "ghcr.io/its-me/workflow". The registry
+      to log in to is derived from the first path segment: it's treated as a
+      hostname (and logged in to) when it contains a "." or ":" or is
+      "localhost", otherwise the image is assumed to be on Docker Hub.
+    required: true
+  username:
+    description: Username for logging in to the registry.
+    required: true
+  password:
+    description: Password or token for logging in to the registry.
+    required: true
+  tags:
+    description: Whitespace-separated list of tag names to create.
+    required: true
+  pattern:
+    description: >
+      Glob pattern of the digest artifacts to download from the current
+      workflow run, e.g. "digest-*". Each artifact holds empty files named
+      after the digests (without the "sha256:" prefix). actions/download-artifact
+      only lists the first 1000 artifacts of a run, so for larger runs use
+      "prefix" and "platforms" instead. Set either "pattern" or "platforms".
+    required: false
+    default: ''
+  platforms:
+    description: >
+      Whitespace-separated list of platforms, e.g. "linux/amd64 linux/arm64".
+      The digest artifact of each is downloaded by its exact name,
+      "<prefix>-<platform with / replaced by ->", through the API (retried on
+      transient errors), and a missing one fails the step. Requires
+      "prefix"; the job needs "actions: read". Set either "pattern" or
+      "platforms".
+    required: false
+    default: ''
+  prefix:
+    description: Name prefix of the digest artifacts downloaded for "platforms", e.g. "digest".
+    required: false
+    default: ''
+  github-token:
+    description: Token used to download the digest artifacts for "platforms".
+    required: false
+    default: ${{ github.token }}
+
+outputs:
+  digest:
+    description: Digest of the assembled multi-platform image.
+    value: ${{ steps.assemble.outputs.digest }}
+
+runs:
+  using: composite
+  steps:
+    - name: Prepare
+      id: prepare
+      shell: bash
+      env:
+        IMAGE: ${{ inputs.image }}
+        PATTERN: ${{ inputs.pattern }}
+        PLATFORMS: ${{ inputs.platforms }}
+        PREFIX: ${{ inputs.prefix }}
+      run: |
+        set -euo pipefail
+        PLATFORMS="${PLATFORMS//[[:space:]]/}"
+        if { [ -n "$PATTERN" ] && [ -n "$PLATFORMS" ]; } || { [ -z "$PATTERN" ] && [ -z "$PLATFORMS" ]; }; then
+          echo "::error::Set either the \"pattern\" or the \"platforms\" input"
+          exit 1
+        fi
+        if [ -n "$PLATFORMS" ] && [ -z "$PREFIX" ]; then
+          echo "::error::The \"platforms\" input requires \"prefix\""
+          exit 1
+        fi
+        first="${IMAGE%%/*}"
+        if [[ "$first" == *.* || "$first" == *:* || "$first" == "localhost" ]]; then
+          echo "registry=$first" >> "$GITHUB_OUTPUT"
+        else
+          echo "registry=" >> "$GITHUB_OUTPUT"
+        fi
+        dir=$(mktemp -d "$RUNNER_TEMP/digests.XXXXXX")
+        echo "dir=$dir" >> "$GITHUB_OUTPUT"
+
+    - name: Download digests by pattern
+      if: inputs.pattern != ''
+      uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      with:
+        path: ${{ steps.prepare.outputs.dir }}
+        pattern: ${{ inputs.pattern }}
+        merge-multiple: true
+
+    - name: Download digests by platform
+      if: inputs.platforms != ''
+      shell: bash
+      env:
+        GH_TOKEN: ${{ inputs.github-token }}
+        PLATFORMS: ${{ inputs.platforms }}
+        PREFIX: ${{ inputs.prefix }}
+        DIR: ${{ steps.prepare.outputs.dir }}
+      run: |
+        set -euo pipefail
+        # The artifacts API occasionally answers with a transient 5xx, so
+        # every call is retried with a growing delay before giving up.
+        retry() {
+          local n
+          for n in 1 2 3 4 5; do
+            "$@" && return 0
+            echo "::warning::attempt $n failed: ${*:1:2}" >&2
+            sleep $((n * 10))
+          done
+          return 1
+        }
+        # Each attempt rewrites the file, so a failed one leaves no partial bytes.
+        zip="$DIR.zip"
+        fetch() { gh api "$1" > "$zip"; }
+        for platform in $PLATFORMS; do
+          name="$PREFIX-${platform//\//-}"
+          id=$(retry gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/artifacts?name=$name" --jq '.artifacts[0].id // empty')
+          if [ -z "$id" ]; then
+            echo "::error::Digest artifact $name not found"
+            exit 1
+          fi
+          retry fetch "repos/$GITHUB_REPOSITORY/actions/artifacts/$id/zip"
+          unzip -oq "$zip" -d "$DIR"
+        done
+        rm -f "$zip"
+
+    - name: Log in to registry
+      uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+      with:
+        registry: ${{ steps.prepare.outputs.registry }}
+        username: ${{ inputs.username }}
+        password: ${{ inputs.password }}
+
+    - name: Assemble image
+      id: assemble
+      shell: bash
+      env:
+        IMAGE: ${{ inputs.image }}
+        TAGS: ${{ inputs.tags }}
+        DIR: ${{ steps.prepare.outputs.dir }}
+      run: |
+        set -euo pipefail
+        sources=()
+        for file in "$DIR"/*; do
+          [ -e "$file" ] || continue
+          digest="${file##*/}"
+          if ! [[ "$digest" =~ ^[0-9a-f]{64}$ ]]; then
+            echo "::error::Unexpected file in the digest artifacts: $digest"
+            exit 1
+          fi
+          sources+=("$IMAGE@sha256:$digest")
+        done
+        if [ "${#sources[@]}" -eq 0 ]; then
+          echo "::error::No digests downloaded"
+          exit 1
+        fi
+        if [ -z "${TAGS//[[:space:]]/}" ]; then
+          echo "::error::No tags given"
+          exit 1
+        fi
+        args=()
+        for tag in $TAGS; do
+          args+=(--tag "$IMAGE:$tag")
+        done
+        printf 'Platform image: %s\n' "${sources[@]}"
+        docker buildx imagetools create "${args[@]}" "${sources[@]}"
+        digest=$(docker buildx imagetools inspect "$IMAGE:$tag" --format '{{json .Manifest}}' | jq -r .digest)
+        echo "digest=$digest" >> "$GITHUB_OUTPUT"
+        echo "Assembled $IMAGE@$digest as: $TAGS"
