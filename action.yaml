@@ -1,5 +1,5 @@
 name: Multi-platform image assemble
-description: Combine per-platform images pushed by digest into one multi-platform image and tag it via `docker buildx imagetools create`.
+description: Combine per-platform images pushed by digest into one tagged multi-platform image, retrying transient registry errors.
 author: Sergey Kanafyev
 
 branding:
