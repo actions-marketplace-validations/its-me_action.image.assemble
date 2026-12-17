@@ -132,7 +132,28 @@ runs:
         done
         rm -f "$zip"
 
+    # A transient registry error (e.g. GHCR's token endpoint dropping the
+    # connection) fails a login, so a failed login is retried once.
     - name: Log in to registry
+      id: login
+      continue-on-error: true
+      uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+      with:
+        registry: ${{ steps.prepare.outputs.registry }}
+        username: ${{ inputs.username }}
+        password: ${{ inputs.password }}
+
+    - name: Wait before retrying the login to registry
+      if: steps.login.outcome == 'failure'
+      shell: bash
+      env:
+        RETRY_DELAY: 30
+      run: |
+        echo "::warning::Login to registry failed, retrying in ${RETRY_DELAY}s"
+        sleep "$RETRY_DELAY"
+
+    - name: Log in to registry (retry)
+      if: steps.login.outcome == 'failure'
       uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
       with:
         registry: ${{ steps.prepare.outputs.registry }}
@@ -171,7 +192,19 @@ runs:
           args+=(--tag "$IMAGE:$tag")
         done
         printf 'Platform image: %s\n' "${sources[@]}"
-        docker buildx imagetools create "${args[@]}" "${sources[@]}"
-        digest=$(docker buildx imagetools inspect "$IMAGE:$tag" --format '{{json .Manifest}}' | jq -r .digest)
+        # A transient registry error fails a command, so it is retried with
+        # a growing delay; recreating the same manifest list is harmless.
+        retry() {
+          local n
+          for n in 1 2 3; do
+            "$@" && return 0
+            [ "$n" -lt 3 ] || break
+            echo "::warning::attempt $n failed, retrying in $((n * 30))s" >&2
+            sleep $((n * 30))
+          done
+          return 1
+        }
+        retry docker buildx imagetools create "${args[@]}" "${sources[@]}"
+        digest=$(retry docker buildx imagetools inspect "$IMAGE:$tag" --format '{{json .Manifest}}' | jq -r .digest)
         echo "digest=$digest" >> "$GITHUB_OUTPUT"
         echo "Assembled $IMAGE@$digest as: $TAGS"
