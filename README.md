@@ -4,7 +4,8 @@ A GitHub Action that combines per-platform images, pushed by digest by
 separate build jobs, into one multi-platform image and tags it via
 `docker buildx imagetools create`. It downloads the digest artifacts of the
 current workflow run, logs in to the registry and creates every tag in a
-single step.
+single step. Transient registry errors are retried: a failed login once after
+30 seconds, a failed assemble up to twice with growing pauses.
 
 It replaces the `assemble` job pattern duplicated across this account's
 image repositories (e.g.
